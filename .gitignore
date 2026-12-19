@@ -53,3 +53,7 @@ metadata/raw/
 # Folders
 /guidelines/
 
+# Local AI governance
+/guidelines/
+/.github/copilot-instructions.md
+
