@@ -13,6 +13,7 @@ from .serializers import (
     SearchParamsSerializer,
 )
 from .services.search import search_books, count_books
+from .services.source_resolver import SourceResolver
 
 
 class BookSearchView(APIView):
@@ -71,3 +72,19 @@ class BookDetailView(generics.RetrieveAPIView):
     permission_classes = [AllowAny]
     queryset = Book.objects.all()
     serializer_class = BookSerializer
+
+
+class BookSourcesView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request, pk):
+        try:
+            book = Book.objects.using("catalog").get(pk=pk)
+        except Book.DoesNotExist:
+            return Response(
+                {"detail": "Libro non trovato."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        resolver = SourceResolver()
+        return Response(resolver.resolve(book))

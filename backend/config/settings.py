@@ -98,6 +98,15 @@ DATABASES = {
             "uri": True,
         },
     },
+    "sources": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": (
+            BASE_DIR.parent / "metadata" / "sources.sqlite"
+        ).as_uri() + "?mode=ro",
+        "OPTIONS": {
+            "uri": True,
+        },
+    },
 }
 
 
@@ -161,6 +170,8 @@ REST_FRAMEWORK = {
 
 DATABASE_ROUTERS = [
     "config.routers.CatalogRouter",
+    "config.routers.SourcesRouter",
+    "config.routers.SourcesRouter",
 ]
 
 AUTH_USER_MODEL = "accounts.User"

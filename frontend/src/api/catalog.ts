@@ -4,6 +4,7 @@ import type {
   Book,
   SearchParams,
   SearchResponse,
+  SourceResponse,
 } from "../types/book";
 
 export function searchBooks(
@@ -28,6 +29,16 @@ export function getBook(
 ): Promise<Book> {
   return apiFetch<Book>(
     `/catalog/books/${id}/`,
+    { signal }
+  );
+}
+
+export function searchBookSources(
+  id: number,
+  signal?: AbortSignal
+): Promise<SourceResponse> {
+  return apiFetch<SourceResponse>(
+    `/catalog/books/${id}/sources/`,
     { signal }
   );
 }

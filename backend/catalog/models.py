@@ -24,3 +24,35 @@ class Book(models.Model):
 
     def __str__(self):
         return self.title
+
+
+class TorrentArchive(models.Model):
+    id = models.IntegerField(primary_key=True)
+    provider = models.TextField()
+    torrent_name = models.TextField()
+    availability_status = models.TextField()
+
+    class Meta:
+        managed = False
+        db_table = "torrent_archives"
+        app_label = "sources"
+
+
+class SourceRecord(models.Model):
+    id = models.IntegerField(primary_key=True)
+    archive_id = models.IntegerField()
+    zlibrary_id = models.TextField(null=True)
+    md5 = models.TextField(null=True)
+    md5_reported = models.TextField(null=True)
+    unavailable = models.IntegerField(null=True)
+    title = models.TextField(null=True)
+    author = models.TextField(null=True)
+    year = models.TextField(null=True)
+    language = models.TextField(null=True)
+    extension = models.TextField(null=True)
+    filesize = models.BigIntegerField(null=True)
+
+    class Meta:
+        managed = False
+        db_table = "source_records"
+        app_label = "sources"

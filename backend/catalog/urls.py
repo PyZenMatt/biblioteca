@@ -1,6 +1,10 @@
 from django.urls import path
 
-from .views import BookSearchView, BookDetailView
+from .views import (
+    BookSearchView,
+    BookDetailView,
+    BookSourcesView,
+)
 
 
 app_name = "catalog"
@@ -15,5 +19,10 @@ urlpatterns = [
         "books/<int:pk>/",
         BookDetailView.as_view(),
         name="book-detail"
+    ),
+    path(
+        "books/<int:pk>/sources/",
+        BookSourcesView.as_view(),
+        name="book-sources"
     ),
 ]

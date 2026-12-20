@@ -1,3 +1,229 @@
-from django.test import TestCase
+import json
+from unittest.mock import MagicMock, patch
 
-# Create your tests here.
+from django.test import SimpleTestCase
+from django.urls import reverse
+from rest_framework.test import APIClient
+
+from .models import Book
+from .services.internet_archive import InternetArchiveProvider
+from .services.source_resolver import SourceResolver
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+    def read(self):
+        return json.dumps(self.payload).encode("utf-8")
+
+
+class SourceResolverTests(SimpleTestCase):
+    def test_partial_results_are_kept_when_a_provider_fails(self):
+        pilimi = MagicMock()
+        pilimi.get_sources.return_value = [
+            {"provider": "pilimi", "torrent_name": "archive.torrent"}
+        ]
+
+        internet_archive = MagicMock()
+        internet_archive.get_sources.side_effect = RuntimeError(
+            "network failure"
+        )
+
+        book = Book(
+            id=1,
+            title="I promessi sposi",
+            author="Alessandro Manzoni",
+            md5="abc",
+        )
+
+        result = SourceResolver(
+            pilimi=pilimi,
+            internet_archive=internet_archive,
+        ).resolve(book)
+
+        self.assertEqual(len(result["sources"]), 1)
+        self.assertEqual(
+            result["providers"]["pilimi"]["status"],
+            "ok",
+        )
+        self.assertEqual(
+            result["providers"]["internet_archive"]["status"],
+            "failure",
+        )
+
+    def test_missing_md5_skips_local_provider(self):
+        pilimi = MagicMock()
+        internet_archive = MagicMock()
+        internet_archive.get_sources.return_value = []
+        book = Book(
+            id=2,
+            title="Titolo",
+            author="Autore",
+            md5=None,
+        )
+
+        result = SourceResolver(
+            pilimi=pilimi,
+            internet_archive=internet_archive,
+        ).resolve(book)
+
+        pilimi.get_sources.assert_not_called()
+        self.assertEqual(
+            result["providers"]["pilimi"]["status"],
+            "skipped",
+        )
+
+    def test_missing_author_skips_internet_archive(self):
+        pilimi = MagicMock()
+        pilimi.get_sources.return_value = []
+        internet_archive = MagicMock()
+        book = Book(
+            id=3,
+            title="Titolo",
+            author=None,
+            md5="abc",
+        )
+
+        result = SourceResolver(
+            pilimi=pilimi,
+            internet_archive=internet_archive,
+        ).resolve(book)
+
+        internet_archive.get_sources.assert_not_called()
+        self.assertEqual(
+            result["providers"]["internet_archive"]["status"],
+            "skipped",
+        )
+
+
+class InternetArchiveProviderTests(SimpleTestCase):
+    @patch("catalog.services.internet_archive.request.urlopen")
+    def test_public_domain_pdf_result_is_normalized(self, urlopen):
+        urlopen.side_effect = [
+            FakeResponse(
+                {
+                    "response": {
+                        "docs": [
+                            {"identifier": "bub_gb_YhUoAAAAYAAJ"}
+                        ]
+                    }
+                }
+            ),
+            FakeResponse(
+                {
+                    "metadata": {
+                        "title": "I promessi sposi",
+                        "creator": "Alessandro Manzoni",
+                        "date": "1833",
+                        "rights": "Public Domain Mark",
+                    },
+                    "files": [
+                        {"name": "book.pdf"},
+                        {"name": "book.torrent"},
+                    ],
+                }
+            ),
+        ]
+
+        provider = InternetArchiveProvider()
+        results = provider.get_sources(
+            "I promessi sposi",
+            "Alessandro Manzoni",
+        )
+
+        self.assertEqual(len(results), 1)
+        result = results[0]
+        self.assertEqual(result["external_id"], "bub_gb_YhUoAAAAYAAJ")
+        self.assertEqual(result["year"], "1833")
+        self.assertEqual(result["formats"], ["PDF"])
+        self.assertEqual(result["rights_status"], "public_domain")
+        self.assertEqual(result["availability_status"], "unverified")
+        self.assertEqual(
+            result["match_type"],
+            "bibliographic_match",
+        )
+        self.assertIn("https://archive.org/download/", result["torrent_url"])
+
+    @patch("catalog.services.internet_archive.request.urlopen")
+    def test_restricted_result_does_not_expose_torrent_url(self, urlopen):
+        urlopen.side_effect = [
+            FakeResponse(
+                {
+                    "response": {
+                        "docs": [
+                            {"identifier": "restricted-item"}
+                        ]
+                    }
+                }
+            ),
+            FakeResponse(
+                {
+                    "metadata": {
+                        "title": "Restricted title",
+                        "creator": "Author",
+                        "rights": "Restricted",
+                        "access-restricted-item": "true",
+                    },
+                    "files": [{"name": "restricted.torrent"}],
+                }
+            ),
+        ]
+
+        result = InternetArchiveProvider().get_sources(
+            "Restricted title",
+            "Author",
+        )[0]
+
+        self.assertEqual(result["rights_status"], "restricted")
+        self.assertIsNone(result["torrent_url"])
+
+
+class BookSourcesViewTests(SimpleTestCase):
+    @patch("catalog.views.SourceResolver")
+    @patch("catalog.models.Book.objects.using")
+    def test_sources_endpoint_returns_normalized_payload(
+        self,
+        using,
+        resolver_class,
+    ):
+        using.return_value.get.return_value = Book(
+            id=123,
+            title="I promessi sposi",
+            author="Alessandro Manzoni",
+            md5="abc",
+        )
+        resolver_class.return_value.resolve.return_value = {
+            "book_id": 123,
+            "sources": [],
+            "providers": {
+                "pilimi": {"status": "ok", "error": None},
+                "internet_archive": {
+                    "status": "ok",
+                    "error": None,
+                },
+            },
+        }
+
+        response = APIClient().get(
+            reverse("catalog:book-sources", args=[123])
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("sources", response.json())
+
+    @patch("catalog.models.Book.objects.using")
+    def test_sources_endpoint_returns_not_found(self, using):
+        using.return_value.get.side_effect = Book.DoesNotExist
+
+        response = APIClient().get(
+            reverse("catalog:book-sources", args=[999])
+        )
+
+        self.assertEqual(response.status_code, 404)
