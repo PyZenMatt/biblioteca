@@ -18,6 +18,26 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 load_dotenv(BASE_DIR / ".env")
 
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "biblioteca-source-resolver",
+    }
+}
+
+SOURCE_RESOLVER_HTTP_TIMEOUT_SECONDS = int(
+    os.getenv("SOURCE_RESOLVER_HTTP_TIMEOUT_SECONDS", "5")
+)
+SOURCE_RESOLVER_DEADLINE_SECONDS = float(
+    os.getenv("SOURCE_RESOLVER_DEADLINE_SECONDS", "10")
+)
+SOURCE_RESOLVER_CACHE_TTL_SECONDS = int(
+    os.getenv("SOURCE_RESOLVER_CACHE_TTL_SECONDS", "3600")
+)
+SOURCE_RESOLVER_MAX_WORKERS = int(
+    os.getenv("SOURCE_RESOLVER_MAX_WORKERS", "5")
+)
+
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 

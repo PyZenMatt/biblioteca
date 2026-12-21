@@ -1,4 +1,7 @@
 from django.db import connections
+from django.core.cache import cache
+from django.conf import settings
+import hashlib
 
 
 class PilimiProvider:
@@ -8,6 +11,12 @@ class PilimiProvider:
         normalized_md5 = md5.strip().lower() if md5 else ""
         if not normalized_md5:
             return []
+
+        digest = hashlib.sha256(normalized_md5.encode("utf-8")).hexdigest()
+        cache_key = f"source-resolver:pilimi:md5:{digest}"
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         with connections["sources"].cursor() as cursor:
             cursor.execute(
@@ -64,4 +73,9 @@ class PilimiProvider:
                     "match_type": "metadata_reference",
                 }
             )
+        cache.set(
+            cache_key,
+            results,
+            timeout=settings.SOURCE_RESOLVER_CACHE_TTL_SECONDS,
+        )
         return results

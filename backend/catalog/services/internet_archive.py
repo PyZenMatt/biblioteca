@@ -1,20 +1,53 @@
 import json
-from urllib import error, parse, request
+import hashlib
+import time
+from concurrent import futures
+from threading import BoundedSemaphore
+from urllib import parse, request
+
+from django.conf import settings
+from django.core.cache import cache
 
 
 ADVANCED_SEARCH_URL = "https://archive.org/advancedsearch.php"
 METADATA_URL = "https://archive.org/metadata/"
-REQUEST_TIMEOUT_SECONDS = 10
+
+_MISSING = object()
+_METADATA_EXECUTOR = futures.ThreadPoolExecutor(
+    max_workers=settings.SOURCE_RESOLVER_MAX_WORKERS
+)
+_EXTERNAL_REQUEST_SEMAPHORE = BoundedSemaphore(
+    settings.SOURCE_RESOLVER_MAX_WORKERS
+)
 
 
 class InternetArchiveProvider:
     name = "internet_archive"
 
-    def get_sources(self, title, author):
+    def get_sources(self, title, author, deadline=None):
         title = title.strip() if title else ""
         author = author.strip() if author else ""
         if not title or not author:
             return []
+
+        digest = hashlib.sha256(
+            f"{title.casefold()}|{author.casefold()}".encode("utf-8")
+        ).hexdigest()
+        provider_cache_key = (
+            f"source-resolver:internet_archive:"
+            f"bibliographic:{digest}"
+        )
+        cached = cache.get(provider_cache_key, _MISSING)
+        if cached is not _MISSING:
+            return cached
+
+        if deadline is None:
+            deadline = (
+                time.monotonic()
+                + settings.SOURCE_RESOLVER_DEADLINE_SECONDS
+            )
+        if time.monotonic() >= deadline:
+            raise TimeoutError("resolver deadline exceeded")
 
         query = f'title:"{title}" AND creator:"{author}"'
         search_url = (
@@ -31,11 +64,7 @@ class InternetArchiveProvider:
             )
         )
 
-        with request.urlopen(
-            search_url,
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        ) as response:
-            search_data = json.loads(response.read().decode("utf-8"))
+        search_data = self._fetch_json(search_url, deadline)
 
         identifiers = [
             item["identifier"]
@@ -43,21 +72,112 @@ class InternetArchiveProvider:
             if item.get("identifier")
         ]
 
+        if not identifiers:
+            cache.set(
+                provider_cache_key,
+                [],
+                timeout=settings.SOURCE_RESOLVER_CACHE_TTL_SECONDS,
+            )
+            return []
+
+        metadata_futures = {
+            _METADATA_EXECUTOR.submit(
+                self._get_metadata,
+                identifier,
+                deadline,
+            ): identifier
+            for identifier in identifiers
+        }
+        metadata_by_identifier = {}
+        complete = True
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            for future in metadata_futures:
+                future.cancel()
+            raise TimeoutError("resolver deadline exceeded")
+
+        try:
+            for future in futures.as_completed(
+                metadata_futures,
+                timeout=remaining,
+            ):
+                identifier = metadata_futures[future]
+                try:
+                    metadata_by_identifier[identifier] = (
+                        future.result()
+                    )
+                except Exception:
+                    complete = False
+        except futures.TimeoutError:
+            complete = False
+            for future in metadata_futures:
+                if not future.done():
+                    future.cancel()
+
         results = []
         for identifier in identifiers:
-            metadata = self._get_metadata(identifier)
+            metadata = metadata_by_identifier.get(identifier)
+            if metadata is None:
+                continue
             source = self._build_source(identifier, metadata)
             if source:
                 results.append(source)
+
+        if complete:
+            cache.set(
+                provider_cache_key,
+                results,
+                timeout=settings.SOURCE_RESOLVER_CACHE_TTL_SECONDS,
+            )
         return results
 
-    def _get_metadata(self, identifier):
+    def _fetch_json(self, url, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("resolver deadline exceeded")
+
+        if not _EXTERNAL_REQUEST_SEMAPHORE.acquire(
+            timeout=remaining
+        ):
+            raise TimeoutError("resolver deadline exceeded")
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("resolver deadline exceeded")
+            with request.urlopen(
+                url,
+                timeout=min(
+                    settings.SOURCE_RESOLVER_HTTP_TIMEOUT_SECONDS,
+                    remaining,
+                ),
+            ) as response:
+                return json.loads(
+                    response.read().decode("utf-8")
+                )
+        finally:
+            _EXTERNAL_REQUEST_SEMAPHORE.release()
+
+    def _get_metadata(self, identifier, deadline):
+        digest = hashlib.sha256(
+            identifier.encode("utf-8")
+        ).hexdigest()
+        metadata_cache_key = (
+            f"source-resolver:internet_archive:"
+            f"metadata:{digest}"
+        )
+        cached = cache.get(metadata_cache_key, _MISSING)
+        if cached is not _MISSING:
+            return cached
+
         url = METADATA_URL + parse.quote(identifier, safe="")
-        with request.urlopen(
-            url,
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        ) as response:
-            return json.loads(response.read().decode("utf-8"))
+        metadata = self._fetch_json(url, deadline)
+        cache.set(
+            metadata_cache_key,
+            metadata,
+            timeout=settings.SOURCE_RESOLVER_CACHE_TTL_SECONDS,
+        )
+        return metadata
 
     def _build_source(self, identifier, metadata):
         metadata_values = metadata.get("metadata", {})

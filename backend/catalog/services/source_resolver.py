@@ -1,5 +1,13 @@
+import time
+from concurrent import futures
+
+from django.conf import settings
+
 from .internet_archive import InternetArchiveProvider
 from .pilimi import PilimiProvider
+
+
+_PROVIDER_EXECUTOR = futures.ThreadPoolExecutor(max_workers=2)
 
 
 class SourceResolver:
@@ -12,20 +20,17 @@ class SourceResolver:
     def resolve(self, book):
         sources = []
         provider_statuses = {}
+        deadline = (
+            time.monotonic()
+            + settings.SOURCE_RESOLVER_DEADLINE_SECONDS
+        )
+        provider_futures = {}
 
         if book.md5:
-            try:
-                pilimi_sources = self.pilimi.get_sources(book.md5)
-                provider_statuses["pilimi"] = {
-                    "status": "ok",
-                    "error": None,
-                }
-                sources.extend(pilimi_sources)
-            except Exception as error:
-                provider_statuses["pilimi"] = {
-                    "status": "failure",
-                    "error": str(error),
-                }
+            provider_futures["pilimi"] = _PROVIDER_EXECUTOR.submit(
+                self.pilimi.get_sources,
+                book.md5,
+            )
         else:
             provider_statuses["pilimi"] = {
                 "status": "skipped",
@@ -33,26 +38,58 @@ class SourceResolver:
             }
 
         if book.title and book.author:
-            try:
-                internet_sources = self.internet_archive.get_sources(
+            provider_futures["internet_archive"] = (
+                _PROVIDER_EXECUTOR.submit(
+                    self.internet_archive.get_sources,
                     book.title,
                     book.author,
+                    deadline,
                 )
-                provider_statuses["internet_archive"] = {
-                    "status": "ok",
-                    "error": None,
-                }
-                sources.extend(internet_sources)
-            except Exception as error:
-                provider_statuses["internet_archive"] = {
-                    "status": "failure",
-                    "error": str(error),
-                }
+            )
         else:
             provider_statuses["internet_archive"] = {
                 "status": "skipped",
                 "error": None,
             }
+
+        for provider_name in ("pilimi", "internet_archive"):
+            provider_future = provider_futures.get(provider_name)
+            if provider_future is None:
+                continue
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                provider_future.cancel()
+                provider_statuses[provider_name] = {
+                    "status": "failure",
+                    "error": "timeout",
+                }
+                continue
+
+            try:
+                provider_sources = provider_future.result(
+                    timeout=remaining
+                )
+                provider_statuses[provider_name] = {
+                    "status": "ok",
+                    "error": None,
+                }
+                sources.extend(provider_sources)
+            except futures.TimeoutError:
+                provider_future.cancel()
+                provider_statuses[provider_name] = {
+                    "status": "failure",
+                    "error": "timeout",
+                }
+            except Exception as error:
+                provider_statuses[provider_name] = {
+                    "status": "failure",
+                    "error": str(error),
+                }
+
+        for provider_future in provider_futures.values():
+            if not provider_future.done():
+                provider_future.cancel()
 
         return {
             "book_id": book.id,

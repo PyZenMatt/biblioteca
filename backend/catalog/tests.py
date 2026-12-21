@@ -1,7 +1,10 @@
 import json
+import time
+import threading
 from unittest.mock import MagicMock, patch
 
-from django.test import SimpleTestCase
+from django.core.cache import cache
+from django.test import SimpleTestCase, override_settings
 from django.urls import reverse
 from rest_framework.test import APIClient
 
@@ -25,6 +28,41 @@ class FakeResponse:
 
 
 class SourceResolverTests(SimpleTestCase):
+    @override_settings(SOURCE_RESOLVER_DEADLINE_SECONDS=0.02)
+    def test_overall_deadline_returns_partial_results(self):
+        pilimi = MagicMock()
+        pilimi.get_sources.return_value = [
+            {"provider": "pilimi", "torrent_name": "archive.torrent"}
+        ]
+
+        internet_archive = MagicMock()
+
+        def slow_provider(title, author, deadline):
+            time.sleep(0.10)
+            return [{"provider": "internet_archive"}]
+
+        internet_archive.get_sources.side_effect = slow_provider
+        book = Book(
+            id=4,
+            title="Deadline",
+            author="Author",
+            md5="abc",
+        )
+
+        started = time.perf_counter()
+        result = SourceResolver(
+            pilimi=pilimi,
+            internet_archive=internet_archive,
+        ).resolve(book)
+        elapsed = time.perf_counter() - started
+
+        self.assertLess(elapsed, 0.20)
+        self.assertEqual(len(result["sources"]), 1)
+        self.assertEqual(
+            result["providers"]["internet_archive"]["status"],
+            "failure",
+        )
+
     def test_partial_results_are_kept_when_a_provider_fails(self):
         pilimi = MagicMock()
         pilimi.get_sources.return_value = [
@@ -104,6 +142,9 @@ class SourceResolverTests(SimpleTestCase):
 
 
 class InternetArchiveProviderTests(SimpleTestCase):
+    def setUp(self):
+        cache.clear()
+
     @patch("catalog.services.internet_archive.request.urlopen")
     def test_public_domain_pdf_result_is_normalized(self, urlopen):
         urlopen.side_effect = [
@@ -183,6 +224,115 @@ class InternetArchiveProviderTests(SimpleTestCase):
 
         self.assertEqual(result["rights_status"], "restricted")
         self.assertIsNone(result["torrent_url"])
+
+    def test_metadata_requests_use_bounded_concurrency(self):
+        identifiers = [
+            {"identifier": f"item-{index}"}
+            for index in range(9)
+        ]
+        active = 0
+        maximum_active = 0
+        lock = threading.Lock()
+
+        def fetch_metadata(provider, identifier, deadline):
+            nonlocal active, maximum_active
+            with lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            time.sleep(0.02)
+            with lock:
+                active -= 1
+            return {
+                "metadata": {
+                    "title": "Concurrent",
+                    "creator": "Author",
+                },
+                "files": [],
+            }
+
+        with (
+            patch.object(
+                InternetArchiveProvider,
+                "_fetch_json",
+                return_value={"response": {"docs": identifiers}},
+            ),
+            patch.object(
+                InternetArchiveProvider,
+                "_get_metadata",
+                autospec=True,
+                side_effect=fetch_metadata,
+            ),
+        ):
+            results = InternetArchiveProvider().get_sources(
+                "Concurrent",
+                "Author",
+            )
+
+        self.assertEqual(len(results), 9)
+        self.assertLessEqual(maximum_active, 5)
+
+    def test_partial_metadata_results_are_returned_and_not_cached(self):
+        identifiers = [
+            {"identifier": "item-ok"},
+            {"identifier": "item-failure"},
+        ]
+
+        def fetch_metadata(provider, identifier, deadline):
+            if identifier == "item-failure":
+                raise TimeoutError("metadata timeout")
+            return {
+                "metadata": {
+                    "title": "Partial",
+                    "creator": "Author",
+                },
+                "files": [],
+            }
+
+        with (
+            patch.object(
+                InternetArchiveProvider,
+                "_fetch_json",
+                return_value={"response": {"docs": identifiers}},
+            ),
+            patch.object(
+                InternetArchiveProvider,
+                "_get_metadata",
+                autospec=True,
+                side_effect=fetch_metadata,
+            ),
+        ):
+            provider = InternetArchiveProvider()
+            first = provider.get_sources("Partial", "Author")
+            second = provider.get_sources("Partial", "Author")
+
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+
+    @override_settings(SOURCE_RESOLVER_CACHE_TTL_SECONDS=0)
+    def test_cache_expiration_for_zero_ttl(self):
+        with patch.object(
+            InternetArchiveProvider,
+            "_fetch_json",
+            return_value={"response": {"docs": []}},
+        ) as fetch_json:
+            provider = InternetArchiveProvider()
+            provider.get_sources("Uncached", "Author")
+            provider.get_sources("Uncached", "Author")
+
+        self.assertEqual(fetch_json.call_count, 2)
+
+    @override_settings(SOURCE_RESOLVER_CACHE_TTL_SECONDS=3600)
+    def test_cache_hit_avoids_repeated_provider_requests(self):
+        with patch.object(
+            InternetArchiveProvider,
+            "_fetch_json",
+            return_value={"response": {"docs": []}},
+        ) as fetch_json:
+            provider = InternetArchiveProvider()
+            provider.get_sources("Cached", "Author")
+            provider.get_sources("Cached", "Author")
+
+        self.assertEqual(fetch_json.call_count, 1)
 
 
 class BookSourcesViewTests(SimpleTestCase):
